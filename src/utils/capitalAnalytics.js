@@ -33,6 +33,95 @@ export function computeTradeDerived(t) {
   return { entry, exit, sl, tp, qty, invested, risk, rr };
 }
 
+const approxEqual = (a, b) => {
+  if ((a === null || a === undefined) && (b === null || b === undefined)) return true;
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  return Math.abs(Number(a) - Number(b)) < 1e-4;
+};
+
+export function recalculateUserLedger({ plan, trades = [] }) {
+  const initialCapital = Number(plan?.initial_capital ?? 100000);
+  let realizedPnl = 0;
+  let deployedCapital = 0;
+
+  const patches = [];
+  const recalculated = [];
+
+  for (const t of trades) {
+    const entry = t.entry_price !== null && t.entry_price !== undefined ? Number(t.entry_price) : null;
+    const exit = t.exit_price !== null && t.exit_price !== undefined ? Number(t.exit_price) : null;
+    const sl = t.stop_loss !== null && t.stop_loss !== undefined ? Number(t.stop_loss) : null;
+    const tp = t.take_profit !== null && t.take_profit !== undefined ? Number(t.take_profit) : null;
+    const qty = t.position_size !== null && t.position_size !== undefined ? Number(t.position_size) : null;
+    const brokerage = t.brokerage !== null && t.brokerage !== undefined ? Number(t.brokerage) : 0;
+
+    const nextInvested =
+      entry !== null && qty !== null && qty > 0
+        ? round2(entry * qty)
+        : t.invested_amount !== null && t.invested_amount !== undefined
+        ? round2(t.invested_amount)
+        : null;
+
+    let nextRisk =
+      t.risk_amount !== null && t.risk_amount !== undefined ? round2(t.risk_amount) : null;
+    if (entry !== null && sl !== null && qty !== null && qty > 0) {
+      const inProfit =
+        t.result === 'open' && (t.direction === 'short' ? sl <= entry : sl >= entry);
+      nextRisk = inProfit ? 0 : round2(Math.abs(entry - sl) * qty);
+    }
+
+    let nextPnl = t.pnl !== null && t.pnl !== undefined ? round2(t.pnl) : null;
+    let nextResult = t.result || 'open';
+    if (nextResult !== 'open' && entry !== null && exit !== null && qty !== null && qty > 0) {
+      const diff = t.direction === 'short' ? entry - exit : exit - entry;
+      nextPnl = round2(diff * qty);
+      nextResult = nextPnl > 0 ? 'win' : nextPnl < 0 ? 'loss' : 'breakeven';
+    } else if (nextResult === 'open') {
+      nextPnl = null;
+    }
+
+    let nextRr = t.risk_reward_ratio || null;
+    if (entry !== null && sl !== null && tp !== null && Math.abs(entry - sl) > 0) {
+      nextRr = `1:${round2(Math.abs(tp - entry) / Math.abs(entry - sl))}`;
+    } else if (nextResult !== 'open' && nextRisk && nextRisk > 0 && nextPnl !== null) {
+      nextRr = `1:${round2(nextPnl / nextRisk)}`;
+    }
+
+    if (nextResult === 'open') {
+      deployedCapital = round2(deployedCapital + (nextInvested || 0));
+    } else {
+      const netPnl = round2(Number(nextPnl || 0) - brokerage);
+      realizedPnl = round2(realizedPnl + netPnl);
+    }
+
+    const nextBalance = round2(initialCapital + realizedPnl - deployedCapital);
+
+    const data = {};
+    if (!approxEqual(t.invested_amount, nextInvested)) data.invested_amount = nextInvested;
+    if (!approxEqual(t.risk_amount, nextRisk)) data.risk_amount = nextRisk;
+    if ((t.risk_reward_ratio || null) !== nextRr) data.risk_reward_ratio = nextRr;
+    if (!approxEqual(t.pnl, nextPnl)) data.pnl = nextPnl;
+    if (t.result !== nextResult) data.result = nextResult;
+    if (!approxEqual(t.balance_amount, nextBalance)) data.balance_amount = nextBalance;
+
+    if (Object.keys(data).length > 0) {
+      patches.push({ id: t.id, data });
+    }
+
+    recalculated.push({
+      ...t,
+      invested_amount: nextInvested,
+      risk_amount: nextRisk,
+      risk_reward_ratio: nextRr,
+      pnl: nextPnl,
+      result: nextResult,
+      balance_amount: nextBalance,
+    });
+  }
+
+  return { patches, trades: recalculated };
+}
+
 export function buildCapitalAnalytics({ plan, trades = [] }) {
   const initialCapital = Number(plan?.initial_capital ?? 100000);
   const riskPercent = Number(plan?.risk_percent ?? 1);
@@ -126,6 +215,7 @@ export function buildCapitalAnalytics({ plan, trades = [] }) {
       result: t.result,
       setup: t.setup || null,
       screenshot_path: t.screenshot_path || null,
+      screenshots: t.screenshots || (t.screenshot_path ? [t.screenshot_path] : []),
       analyzed: Boolean(t.ai_analysis),
       balance_amount:
         t.balance_amount !== null && t.balance_amount !== undefined

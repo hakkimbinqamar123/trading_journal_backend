@@ -1,12 +1,13 @@
 import { capitalRepository } from '../repositories/capital.repository.js';
-import { buildCapitalAnalytics } from '../utils/capitalAnalytics.js';
+import { tradesRepository } from '../repositories/trades.repository.js';
+import { buildCapitalAnalytics, recalculateUserLedger } from '../utils/capitalAnalytics.js';
 import { createError } from '../utils/appError.js';
 
 export const capitalService = {
   getCapitalOverview: async (userId) => {
     const [plan, trades] = await Promise.all([
       capitalRepository.findPlanByUserId(userId),
-      capitalRepository.findAllTradesAsc(userId),
+      capitalRepository.findCapitalTradesAsc(userId),
     ]);
     return buildCapitalAnalytics({ plan, trades });
   },
@@ -39,6 +40,17 @@ export const capitalService = {
       maxTrades,
       currency,
     });
+
+    const [updatedPlan, allAsc] = await Promise.all([
+      capitalRepository.findPlanByUserId(userId),
+      capitalRepository.findAllTradesAsc(userId),
+    ]);
+    const { patches } = recalculateUserLedger({ plan: updatedPlan, trades: allAsc });
+    if (patches.length) {
+      await Promise.all(
+        patches.map((p) => tradesRepository.updateByIdAndUser(p.id, userId, p.data))
+      );
+    }
 
     return capitalService.getCapitalOverview(userId);
   },

@@ -1,33 +1,72 @@
-import { pool } from '../config/db.js';
+import { assertUserId, forUser, serializeCapitalPlan, serializeTrade } from '../config/db.js';
 
 export const capitalRepository = {
   findPlanByUserId: async (userId) => {
-    const [[row]] = await pool.query(
-      'SELECT * FROM capital_plans WHERE user_id = ?',
-      [userId]
-    );
-    return row || null;
+    const uid = assertUserId(userId);
+    const row = await forUser(uid).capitalPlan.findUnique({
+      where: { user_id: uid },
+    });
+    return serializeCapitalPlan(row);
   },
 
   upsertPlan: async ({ userId, initialCapital, riskPercent, riskRewardRatio, maxTrades, currency }) => {
-    await pool.query(
-      `INSERT INTO capital_plans (user_id, initial_capital, risk_percent, risk_reward_ratio, max_trades, currency)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         initial_capital = VALUES(initial_capital),
-         risk_percent = VALUES(risk_percent),
-         risk_reward_ratio = VALUES(risk_reward_ratio),
-         max_trades = VALUES(max_trades),
-         currency = VALUES(currency)`,
-      [userId, initialCapital, riskPercent, riskRewardRatio, maxTrades, currency]
-    );
+    const uid = assertUserId(userId);
+    await forUser(uid).capitalPlan.upsert({
+      where: { user_id: uid },
+      create: {
+        user_id: uid,
+        initial_capital: initialCapital,
+        risk_percent: riskPercent,
+        risk_reward_ratio: riskRewardRatio,
+        max_trades: maxTrades,
+        currency,
+      },
+      update: {
+        initial_capital: initialCapital,
+        risk_percent: riskPercent,
+        risk_reward_ratio: riskRewardRatio,
+        max_trades: maxTrades,
+        currency,
+      },
+    });
   },
 
   findAllTradesAsc: async (userId) => {
-    const [rows] = await pool.query(
-      'SELECT * FROM trades WHERE user_id = ? ORDER BY traded_at ASC, id ASC',
-      [userId]
-    );
-    return rows;
+    const uid = assertUserId(userId);
+    const rows = await forUser(uid).trade.findMany({
+      where: { user_id: uid },
+      orderBy: [{ traded_at: 'asc' }, { id: 'asc' }],
+    });
+    return rows.map(serializeTrade);
+  },
+
+  findCapitalTradesAsc: async (userId) => {
+    const uid = assertUserId(userId);
+    const rows = await forUser(uid).trade.findMany({
+      where: { user_id: uid },
+      select: {
+        id: true,
+        exchange: true,
+        symbol: true,
+        direction: true,
+        traded_at: true,
+        entry_price: true,
+        exit_price: true,
+        stop_loss: true,
+        take_profit: true,
+        position_size: true,
+        invested_amount: true,
+        risk_amount: true,
+        risk_reward_ratio: true,
+        balance_amount: true,
+        brokerage: true,
+        pnl: true,
+        result: true,
+        setup: true,
+        screenshot_path: true,
+      },
+      orderBy: [{ traded_at: 'asc' }, { id: 'asc' }],
+    });
+    return rows.map(serializeTrade);
   },
 };

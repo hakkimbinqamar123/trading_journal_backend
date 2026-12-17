@@ -1,10 +1,55 @@
 import { tradesRepository } from '../repositories/trades.repository.js';
 import { capitalRepository } from '../repositories/capital.repository.js';
 import { aiService } from './ai.service.js';
+import { marketService } from './market.service.js';
 import { buildDashboardAnalytics, formatSummaryForAI } from '../utils/analytics.js';
-import { buildCapitalAnalytics } from '../utils/capitalAnalytics.js';
+import { buildCapitalAnalytics, recalculateUserLedger } from '../utils/capitalAnalytics.js';
 import { createError } from '../utils/appError.js';
-import { UPLOAD_DIR, removeUploadedFile } from '../middleware/upload.middleware.js';
+import { parseScreenshotsList } from '../config/db.js';
+import { UPLOAD_DIR, removeUploadedFiles } from '../middleware/upload.middleware.js';
+
+const MAX_TRADE_IMAGES = 3;
+
+function normalizeFileList(filesOrFile) {
+  if (!filesOrFile) return [];
+  return (Array.isArray(filesOrFile) ? filesOrFile : [filesOrFile]).filter(Boolean).slice(0, MAX_TRADE_IMAGES);
+}
+
+function getTradeScreenshots(trade) {
+  if (!trade) return [];
+  if (Array.isArray(trade.screenshots) && trade.screenshots.length) {
+    return trade.screenshots.slice(0, MAX_TRADE_IMAGES);
+  }
+  return parseScreenshotsList(trade.screenshot_paths, trade.screenshot_path);
+}
+
+function parseRetainedScreenshots(raw, allowedScreenshots) {
+  if (raw === undefined || raw === null) return null;
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) list = parsed;
+      } catch {
+        list = [];
+      }
+    }
+  }
+  const allowedSet = new Set(allowedScreenshots);
+  const out = [];
+  const seen = new Set();
+  for (const name of list) {
+    if (typeof name === 'string' && allowedSet.has(name) && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out.slice(0, MAX_TRADE_IMAGES);
+}
 
 const FIELDS = [
   'exchange', 'symbol', 'segment', 'direction', 'timeframe', 'traded_at', 'sell_at',
@@ -13,13 +58,13 @@ const FIELDS = [
   'brokerage', 'pnl', 'setup', 'reason', 'outcome_notes', 'emotions',
 ];
 
-const RANGE_DAYS = { '7d': 7, '30d': 30, '90d': 90 };
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const pendingAiTrades = new Set();
 
 async function autoFillAndSaveTradeFromScreenshot({ tradeId, userId }) {
   const current = await tradesRepository.findByIdAndUser(tradeId, userId);
-  if (!current?.screenshot_path) return current;
+  const screenshots = getTradeScreenshots(current);
+  if (!screenshots.length) return current;
 
   const [rawPlan, allTrades] = await Promise.all([
     capitalRepository.findPlanByUserId(userId),
@@ -28,7 +73,7 @@ async function autoFillAndSaveTradeFromScreenshot({ tradeId, userId }) {
   const cap = buildCapitalAnalytics({ plan: rawPlan, trades: allTrades });
   const plan = cap.plan;
 
-  const rawExtracted = await aiService.extractTradeFromScreenshot(UPLOAD_DIR, current.screenshot_path, plan);
+  const rawExtracted = await aiService.extractTradeFromScreenshot(UPLOAD_DIR, screenshots, plan);
   const extracted = normalizeExtractedFields(rawExtracted);
 
   const merged = {
@@ -94,18 +139,7 @@ async function autoFillAndSaveTradeFromScreenshot({ tradeId, userId }) {
     await tradesRepository.updateByIdAndUser(tradeId, userId, patch);
   }
 
-  // Recompute exact running balance from Capital Plan & save balance_amount if still blank
-  if (current.balance_amount === null || current.balance_amount === undefined) {
-    const updatedAll = await capitalRepository.findAllTradesAsc(userId);
-    const updatedCap = buildCapitalAnalytics({ plan: rawPlan, trades: updatedAll });
-    const rowInLedger = updatedCap.ledger.find((l) => l.id === Number(tradeId));
-    if (rowInLedger && rowInLedger.balance_amount !== null && rowInLedger.balance_amount !== undefined) {
-      await tradesRepository.updateByIdAndUser(tradeId, userId, {
-        balance_amount: rowInLedger.balance_amount,
-      });
-    }
-  }
-
+  await tradesService.recalculateAllTrades(userId);
   return tradesRepository.findByIdAndUser(tradeId, userId);
 }
 
@@ -258,52 +292,69 @@ function mergeMissingFields(body = {}, extracted = {}) {
   return merged;
 }
 
-function buildFilterWhere(userId, { range, from, to, symbol, setup, exchange } = {}) {
-  const where = ['user_id = ?'];
-  const args = [userId];
-  if (range && RANGE_DAYS[range]) {
-    where.push('traded_at >= DATE_SUB(NOW(), INTERVAL ? DAY)');
-    args.push(RANGE_DAYS[range]);
-  } else if (range === 'ytd') {
-    where.push("traded_at >= DATE_FORMAT(NOW(), '%Y-01-01 00:00:00')");
+function withSoftTimeout(promise, ms) {
+  return Promise.race([
+    promise.catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+async function loadChatContext(userId, body) {
+  const { messages, range, from, to, symbol, setup, exchange, search, notes, marketStatus } = body || {};
+  if (!Array.isArray(messages) || !messages.some((m) => m?.role === 'user' && String(m.content || '').trim())) {
+    throw createError('Please enter a message.', 400);
   }
-  if (from) {
-    where.push('traded_at >= ?');
-    args.push(`${String(from).slice(0, 10)} 00:00:00`);
-  }
-  if (to) {
-    where.push('traded_at <= ?');
-    args.push(`${String(to).slice(0, 10)} 23:59:59`);
-  }
-  if (symbol) {
-    where.push('symbol = ?');
-    args.push(String(symbol).trim().toUpperCase());
-  }
-  if (exchange) {
-    where.push('exchange = ?');
-    args.push(String(exchange).trim().toUpperCase());
-  }
-  if (setup) {
-    if (setup === '(none)') {
-      where.push("(setup IS NULL OR TRIM(setup) = '')");
-    } else {
-      where.push('setup = ?');
-      args.push(String(setup));
-    }
-  }
+  const hasFilter = Boolean(
+    (range && range !== 'all') || from || to || symbol || setup || exchange || search
+  );
+  const [filteredRows, plan, allAsc, livePnl] = await Promise.all([
+    tradesRepository.findFilteredForDashboard({ userId, range, from, to, symbol, setup, exchange, search }),
+    capitalRepository.findPlanByUserId(userId),
+    capitalRepository.findAllTradesAsc(userId),
+    withSoftTimeout(marketService.getLivePortfolioPnl(userId, { search }), 2500),
+  ]);
+
+  const analytics = buildDashboardAnalytics(filteredRows);
+  const summaryText = formatSummaryForAI(analytics);
+  const overallAllTimeText = hasFilter
+    ? formatSummaryForAI(buildDashboardAnalytics(allAsc))
+    : null;
+  const capital = buildCapitalAnalytics({ plan, trades: allAsc });
+  const recentTrades = [...(hasFilter ? filteredRows : allAsc)].reverse().slice(0, 20);
+
   return {
-    clause: `WHERE ${where.join(' AND ')}`,
-    args,
+    messages,
+    summaryText,
+    overallAllTimeText,
+    trades: recentTrades,
+    capital,
+    livePnl,
+    notes: notes || null,
+    marketStatus: marketStatus || null,
   };
 }
 
 export const tradesService = {
-  getStats: (userId) => tradesRepository.getStats(userId),
+  recalculateAllTrades: async (userId) => {
+    const [plan, allAsc] = await Promise.all([
+      capitalRepository.findPlanByUserId(userId),
+      capitalRepository.findAllTradesAsc(userId),
+    ]);
+    const { patches } = recalculateUserLedger({ plan, trades: allAsc });
+    if (patches.length) {
+      await Promise.all(
+        patches.map((p) => tradesRepository.updateByIdAndUser(p.id, userId, p.data))
+      );
+    }
+    return { total: allAsc.length, updated: patches.length };
+  },
 
-  getDashboard: async (userId, query) => {
-    const { clause, args } = buildFilterWhere(userId, query);
+  getStats: (userId, query = {}) => tradesRepository.getStats(userId, { search: query.search }),
+
+  getDashboard: async (userId, query = {}) => {
+    const filtersObj = { userId, ...query };
     const [rows, filters] = await Promise.all([
-      tradesRepository.findFilteredForDashboard(clause, args),
+      tradesRepository.findFilteredForDashboard(filtersObj),
       tradesRepository.findDistinctFilters(userId),
     ]);
     return {
@@ -313,16 +364,14 @@ export const tradesService = {
   },
 
   chatWithCoach: async (userId, body) => {
-    const { messages, range, from, to, symbol, setup, exchange } = body || {};
-    if (!Array.isArray(messages) || !messages.some((m) => m?.role === 'user' && String(m.content || '').trim())) {
-      throw createError('Please enter a message.', 400);
-    }
-    const { clause, args } = buildFilterWhere(userId, { range, from, to, symbol, setup, exchange });
-    const rows = await tradesRepository.findFilteredFullAsc(clause, args);
-    const analytics = buildDashboardAnalytics(rows);
-    const summaryText = formatSummaryForAI(analytics);
-    const recent30 = [...rows].reverse().slice(0, 30);
-    const reply = await aiService.chatWithCoach({ messages, summaryText, trades: recent30 });
+    const ctx = await loadChatContext(userId, body);
+    const reply = await aiService.chatWithCoach(ctx);
+    return { reply };
+  },
+
+  chatWithCoachStream: async (userId, body, { onDelta, signal } = {}) => {
+    const ctx = await loadChatContext(userId, body);
+    const reply = await aiService.chatWithCoachStream({ ...ctx, onDelta, signal });
     return { reply };
   },
 
@@ -335,17 +384,19 @@ export const tradesService = {
     return { insights };
   },
 
-  extractFromScreenshot: async (file) => {
-    if (!file) throw createError('Please attach a chart or order screenshot.', 400);
+  extractFromScreenshot: async (filesOrFile) => {
+    const files = normalizeFileList(filesOrFile);
+    if (!files.length) throw createError('Please attach a chart or order screenshot.', 400);
+    const filenames = files.map((f) => f.filename);
     try {
-      const raw = await aiService.extractTradeFromScreenshot(UPLOAD_DIR, file.filename);
+      const raw = await aiService.extractTradeFromScreenshot(UPLOAD_DIR, filenames);
       return normalizeExtractedFields(raw);
     } finally {
-      removeUploadedFile(file.filename);
+      await removeUploadedFiles(filenames);
     }
   },
 
-  listTrades: async (userId, { result, symbol, exchange, page, limit } = {}) => {
+  listTrades: async (userId, { result, symbol, exchange, search, page, limit } = {}) => {
     const [plan, allAsc] = await Promise.all([
       capitalRepository.findPlanByUserId(userId),
       capitalRepository.findAllTradesAsc(userId),
@@ -353,31 +404,17 @@ export const tradesService = {
     const cap = buildCapitalAnalytics({ plan, trades: allAsc });
     const byId = new Map(cap.ledger.map((item) => [item.id, item]));
 
-    const where = ['user_id = ?'];
-    const args = [userId];
-    if (result) {
-      where.push('result = ?');
-      args.push(result);
-    }
-    if (symbol) {
-      where.push('symbol = ?');
-      args.push(String(symbol).toUpperCase());
-    }
-    if (exchange) {
-      where.push('exchange = ?');
-      args.push(String(exchange).toUpperCase());
-    }
-    const whereSql = where.join(' AND ');
+    const listFilters = { userId, result, symbol, exchange, search };
     const paginate = page !== undefined || limit !== undefined;
 
     if (paginate) {
       const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 10));
-      const total = await tradesRepository.countFiltered(whereSql, args);
+      const total = await tradesRepository.countFiltered(listFilters);
       const totalPages = Math.max(1, Math.ceil(total / safeLimit));
       const requestedPage = Math.max(1, Number.parseInt(page, 10) || 1);
       const safePage = Math.min(requestedPage, totalPages);
       const offset = (safePage - 1) * safeLimit;
-      const rows = await tradesRepository.listSummaries(whereSql, args, {
+      const rows = await tradesRepository.listSummaries(listFilters, {
         limit: safeLimit,
         offset,
       });
@@ -391,7 +428,7 @@ export const tradesService = {
       return { items, total, page: safePage, limit: safeLimit, totalPages };
     }
 
-    const rows = await tradesRepository.listSummaries(whereSql, args);
+    const rows = await tradesRepository.listSummaries(listFilters);
     return rows.map((r) => {
       const enriched = byId.get(r.id);
       return {
@@ -420,8 +457,10 @@ export const tradesService = {
     };
   },
 
-  createTrade: async (userId, body, file) => {
-    const autoFill = Boolean(file && (body.auto_fill === 'true' || body.auto_fill === true || !body.symbol));
+  createTrade: async (userId, body, filesOrFile) => {
+    const files = normalizeFileList(filesOrFile);
+    const uploadedNames = files.map((f) => f.filename);
+    const autoFill = Boolean(uploadedNames.length && (body.auto_fill === 'true' || body.auto_fill === true || !body.symbol));
     const runAi = body.run_ai === 'true' || body.run_ai === true;
 
     const d = cleanTradeInput(body);
@@ -429,30 +468,45 @@ export const tradesService = {
     if (!d.direction) d.direction = 'long';
     if (!d.symbol && autoFill) d.symbol = 'PENDING';
     if (!d.symbol || !d.direction || !d.traded_at) {
-      if (file) removeUploadedFile(file.filename);
+      await removeUploadedFiles(uploadedNames);
       throw createError('Symbol, direction and date are required.', 400);
     }
     if (!d.result) d.result = 'open';
     try {
       validateMandatoryManualFields(d, body.status);
     } catch (err) {
-      if (file) removeUploadedFile(file.filename);
+      await removeUploadedFiles(uploadedNames);
       throw err;
     }
-    d.user_id = userId;
     d.initial_stop_loss = d.stop_loss;
-    d.screenshot_path = file?.filename ?? null;
+    d.screenshot_path = uploadedNames[0] ?? null;
+    d.screenshot_paths = uploadedNames.length ? JSON.stringify(uploadedNames) : null;
 
-    const id = await tradesRepository.create(d);
+    const id = await tradesRepository.create(userId, d);
+    await tradesService.recalculateAllTrades(userId);
     const ai_pending = scheduleBackgroundAi({ tradeId: id, userId, autoFill, runAi });
     return { id, ai_pending };
   },
 
-  updateTrade: async (userId, id, body, file) => {
+  updateTrade: async (userId, id, body, filesOrFile) => {
+    const files = normalizeFileList(filesOrFile);
+    const uploadedNames = files.map((f) => f.filename);
     const existing = await tradesRepository.findByIdAndUser(id, userId);
-    if (!existing) throw createError('Trade not found', 404);
+    if (!existing) {
+      await removeUploadedFiles(uploadedNames);
+      throw createError('Trade not found', 404);
+    }
 
-    const hasScreenshot = Boolean(file?.filename || existing.screenshot_path);
+    const existingList = getTradeScreenshots(existing);
+    const retained = parseRetainedScreenshots(body.existing_screenshots, existingList);
+    const nextScreenshots =
+      retained !== null
+        ? [...retained, ...uploadedNames].slice(0, MAX_TRADE_IMAGES)
+        : uploadedNames.length
+        ? uploadedNames.slice(0, MAX_TRADE_IMAGES)
+        : existingList;
+
+    const hasScreenshot = nextScreenshots.length > 0;
     const autoFill = Boolean(hasScreenshot && (body.auto_fill === 'true' || body.auto_fill === true));
     const runAi = body.run_ai === 'true' || body.run_ai === true;
 
@@ -460,7 +514,7 @@ export const tradesService = {
     try {
       validateMandatoryManualFields(d, body.status);
     } catch (err) {
-      if (file) removeUploadedFile(file.filename);
+      await removeUploadedFiles(uploadedNames);
       throw err;
     }
 
@@ -520,11 +574,21 @@ export const tradesService = {
       }
     }
 
-    if (file) d.screenshot_path = file.filename;
+    const screenshotsChanged = retained !== null || uploadedNames.length > 0;
+    if (screenshotsChanged) {
+      d.screenshot_path = nextScreenshots[0] ?? null;
+      d.screenshot_paths = nextScreenshots.length ? JSON.stringify(nextScreenshots) : null;
+    }
     if (Object.keys(d).length) {
       await tradesRepository.updateByIdAndUser(id, userId, d);
     }
-    if (file) removeUploadedFile(existing.screenshot_path);
+    if (screenshotsChanged) {
+      const keepSet = new Set(nextScreenshots);
+      const removedOld = existingList.filter((name) => !keepSet.has(name));
+      const excessUploads = uploadedNames.filter((name) => !keepSet.has(name));
+      await removeUploadedFiles([...removedOld, ...excessUploads]);
+    }
+    await tradesService.recalculateAllTrades(userId);
 
     const tradeId = Number(id);
     const ai_pending = scheduleBackgroundAi({ tradeId, userId, autoFill, runAi });
@@ -534,14 +598,16 @@ export const tradesService = {
   deleteTrade: async (userId, id) => {
     const existing = await tradesRepository.findScreenshotByIdAndUser(id, userId);
     if (!existing) throw createError('Trade not found', 404);
+    const allFiles = getTradeScreenshots(existing);
     await tradesRepository.deleteByIdAndUser(id, userId);
-    removeUploadedFile(existing.screenshot_path);
+    await removeUploadedFiles(allFiles);
+    await tradesService.recalculateAllTrades(userId);
   },
 
   analyzeTrade: async (userId, id) => {
     let trade = await tradesRepository.findByIdAndUser(id, userId);
     if (!trade) throw createError('Trade not found', 404);
-    if (trade.screenshot_path && (!trade.entry_price || !trade.reason || !trade.setup || !trade.timeframe)) {
+    if (getTradeScreenshots(trade).length && (!trade.entry_price || !trade.reason || !trade.setup || !trade.timeframe)) {
       try {
         trade = await autoFillAndSaveTradeFromScreenshot({ tradeId: trade.id, userId });
       } catch (err) {
@@ -597,6 +663,7 @@ export const tradesService = {
       risk_amount: nextRisk,
       trailing_sl_history: JSON.stringify(history),
     });
+    await tradesService.recalculateAllTrades(userId);
 
     return tradesService.getTradeById(userId, trade.id);
   },
@@ -638,19 +705,7 @@ export const tradesService = {
     }
 
     await tradesRepository.updateByIdAndUser(trade.id, userId, patch);
-
-    // Recompute and store full running balance after closing
-    const [rawPlan, allTrades] = await Promise.all([
-      capitalRepository.findPlanByUserId(userId),
-      capitalRepository.findAllTradesAsc(userId),
-    ]);
-    const cap = buildCapitalAnalytics({ plan: rawPlan, trades: allTrades });
-    const rowInLedger = cap.ledger.find((l) => l.id === trade.id);
-    if (rowInLedger && rowInLedger.balance_amount !== null && rowInLedger.balance_amount !== undefined) {
-      await tradesRepository.updateByIdAndUser(trade.id, userId, {
-        balance_amount: rowInLedger.balance_amount,
-      });
-    }
+    await tradesService.recalculateAllTrades(userId);
 
     return tradesService.getTradeById(userId, trade.id);
   },

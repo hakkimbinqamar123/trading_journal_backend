@@ -227,10 +227,12 @@ export function computeLivePortfolioSnapshot({ trades = [], quotesByKey = {} }) 
   const stockMap = new Map();
 
   let openInvested = 0;
+  let openQuotedInvested = 0;
   let openCurrentValue = 0;
   let totalUnrealizedPnl = 0;
   let totalRealizedPnl = 0;
   let openPositions = 0;
+  let quotedOpenPositions = 0;
 
   for (const t of trades) {
     const ex = (t.exchange || 'NSE').toUpperCase();
@@ -286,6 +288,8 @@ export function computeLivePortfolioSnapshot({ trades = [], quotesByKey = {} }) 
         curVal = round2(cmp * qty);
         livePnl = round2((t.direction === 'short' ? entry - cmp : cmp - entry) * qty);
         livePnlPct = invested > 0 ? round2((livePnl / invested) * 100) : null;
+        quotedOpenPositions += 1;
+        openQuotedInvested = round2(openQuotedInvested + invested);
         openCurrentValue = round2(openCurrentValue + curVal);
         totalUnrealizedPnl = round2(totalUnrealizedPnl + livePnl);
         st.current_value = round2(st.current_value + curVal);
@@ -364,9 +368,12 @@ export function computeLivePortfolioSnapshot({ trades = [], quotesByKey = {} }) 
     byStock,
     totals: {
       open_positions: openPositions,
+      quoted_open_positions: quotedOpenPositions,
       open_invested: openInvested,
       open_current_value: openCurrentValue,
       total_unrealized_pnl: totalUnrealizedPnl,
+      open_unrealized_pct:
+        openQuotedInvested > 0 ? round2((totalUnrealizedPnl / openQuotedInvested) * 100) : null,
       total_realized_pnl: totalRealizedPnl,
       net_combined_pnl: round2(totalUnrealizedPnl + totalRealizedPnl),
     },
@@ -448,8 +455,30 @@ export const marketService = {
     return quote;
   },
 
-  getLivePortfolioPnl: async (userId, { includeAiSummary = false, force = false } = {}) => {
-    const trades = await tradesRepository.findFilteredFullAsc('WHERE user_id = ?', [userId]);
+  getLivePortfolioPnl: async (
+    userId,
+    {
+      includeAiSummary = false,
+      force = false,
+      range,
+      from,
+      to,
+      symbol,
+      setup,
+      exchange,
+      search = '',
+    } = {}
+  ) => {
+    const trades = await tradesRepository.findFilteredFullAsc({
+      userId,
+      range,
+      from,
+      to,
+      symbol,
+      setup,
+      exchange,
+      search,
+    });
 
     const pairs = new Map();
     for (const t of trades) {

@@ -182,7 +182,25 @@ export function buildDashboardAnalytics(rows) {
         result: t.result,
         setup: t.setup,
         screenshot_path: t.screenshot_path,
+        screenshots: t.screenshots || (t.screenshot_path ? [t.screenshot_path] : []),
         analyzed: Boolean(t.ai_analysis),
+      })),
+    openTrades: [...openTrades]
+      .reverse()
+      .map((t) => ({
+        id: t.id,
+        exchange: t.exchange || 'NSE',
+        symbol: t.symbol,
+        direction: t.direction,
+        timeframe: t.timeframe,
+        traded_at: t.traded_at,
+        entry_price: t.entry_price,
+        stop_loss: t.stop_loss,
+        take_profit: t.take_profit,
+        position_size: t.position_size,
+        invested_amount: t.invested_amount,
+        risk_amount: t.risk_amount,
+        setup: t.setup,
       })),
   };
 }
@@ -193,7 +211,7 @@ export function formatSummaryForAI(analytics) {
     `Total trades: ${o.total_trades} (${o.closed_trades} closed, ${o.open_trades} open)`,
     `Record: ${o.wins}W / ${o.losses}L / ${o.breakevens}BE | Win rate: ${o.win_rate === null ? 'N/A' : `${o.win_rate}%`}`,
     `Net P&L: ${o.total_pnl} | Gross profit: +${o.gross_profit} | Gross loss: -${o.gross_loss}`,
-    `Profit factor: ${o.profit_factor ?? 'N/A'} | Expectancy per trade: ${o.expectancy ?? 'N/A'} | Max drawdown: ${o.max_drawdown}`,
+    `Max drawn profit: ${o.max_drawn_profit ?? 0} | Max drawdown: ${o.max_drawdown} | Expectancy per trade: ${o.expectancy ?? 'N/A'}`,
     `Avg win: ${o.avg_win ?? 'N/A'} | Avg loss: ${o.avg_loss ?? 'N/A'}`,
     `Current streak: ${o.current_streak.count} ${o.current_streak.type} | Best win streak: ${o.best_win_streak} | Worst loss streak: ${o.worst_loss_streak}`,
   ];

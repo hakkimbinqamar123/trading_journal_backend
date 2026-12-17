@@ -7,6 +7,7 @@ import { errorHandler } from './middleware/error.middleware.js';
 import { authRouter } from './routes/auth.routes.js';
 import { tradesRouter } from './routes/trades.routes.js';
 import { capitalRouter } from './routes/capital.routes.js';
+import { notesRouter } from './routes/notes.routes.js';
 
 const app = express();
 
@@ -23,6 +24,7 @@ app.use('/uploads', express.static(UPLOAD_DIR));
 app.use('/api/auth', authRouter);
 app.use('/api/trades', tradesRouter);
 app.use('/api/capital', capitalRouter);
+app.use('/api/notes', notesRouter);
 
 app.use(errorHandler);
 

@@ -2,7 +2,10 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { authRepository } from '../repositories/auth.repository.js';
+import { mailService } from './mail.service.js';
 import { createError } from '../utils/appError.js';
+
+const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 const ACCESS_EXPIRES = process.env.JWT_ACCESS_EXPIRES || '15m';
 export const REFRESH_DAYS = Math.max(1, Number(process.env.JWT_REFRESH_EXPIRES_DAYS) || 7);
@@ -196,5 +199,70 @@ export const authService = {
     await authRepository.updatePasswordHash(userId, nextHash);
     await authRepository.revokeAllUserRefreshTokens(userId);
     return createSession(user);
+  },
+
+  forgotPassword: async ({ email, origin } = {}) => {
+    const cleanEmail = normalizeEmail(email);
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw createError('Please enter a valid email address.', 400);
+    }
+
+    const genericMessage = 'If an account exists for that email, a password reset link has been sent.';
+    const user = await authRepository.findUserByEmail(cleanEmail);
+    if (!user) {
+      return { message: genericMessage };
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashToken(rawToken);
+    const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+
+    await authRepository.invalidateUnusedResetTokens(user.id);
+    await authRepository.insertPasswordResetToken({
+      userId: user.id,
+      tokenHash,
+      expiresAt,
+    });
+
+    const baseOrigin = String(process.env.CLIENT_ORIGIN || origin || 'http://localhost:5173').replace(/\/+$/, '');
+    const resetLink = `${baseOrigin}/#reset-password/${rawToken}`;
+
+    const mailResult = await mailService.sendPasswordResetEmail({
+      to: user.email,
+      name: user.name,
+      resetLink,
+    });
+
+    if (!mailResult.sent && process.env.NODE_ENV !== 'production') {
+      return {
+        message: 'SMTP is not configured in server/.env yet — use the reset link below for local testing:',
+        devResetLink: resetLink,
+      };
+    }
+
+    return { message: genericMessage };
+  },
+
+  resetPassword: async ({ token, newPassword } = {}) => {
+    const rawToken = String(token || '').trim();
+    const rawPassword = String(newPassword || '');
+    if (!rawToken) {
+      throw createError('Reset token is required.', 400);
+    }
+    if (rawPassword.length < 8) {
+      throw createError('New password must be at least 8 characters.', 400);
+    }
+
+    const row = await authRepository.findPasswordResetTokenByHash(hashToken(rawToken));
+    if (!row || row.used_at || new Date(row.expires_at).getTime() <= Date.now()) {
+      throw createError('Reset link is invalid or has expired. Please request a new one.', 400);
+    }
+
+    const nextHash = await hashPassword(rawPassword);
+    await authRepository.updatePasswordHash(row.user_id, nextHash);
+    await authRepository.markPasswordResetTokenUsed(row.id);
+    await authRepository.revokeAllUserRefreshTokens(row.user_id);
+
+    return { message: 'Password reset successfully. Please sign in with your new password.' };
   },
 };

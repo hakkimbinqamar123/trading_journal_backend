@@ -98,4 +98,26 @@ export const authController = {
       next(e);
     }
   },
+
+  forgotPassword: async (req, res, next) => {
+    try {
+      const origin = req.headers.origin;
+      res.json(await authService.forgotPassword({ email: req.body?.email, origin }));
+    } catch (e) {
+      next(e);
+    }
+  },
+
+  resetPassword: async (req, res, next) => {
+    try {
+      res.json(
+        await authService.resetPassword({
+          token: req.body?.token,
+          newPassword: req.body?.newPassword,
+        })
+      );
+    } catch (e) {
+      next(e);
+    }
+  },
 };
